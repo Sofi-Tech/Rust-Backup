@@ -74,14 +74,28 @@ async fn main() {
      * Dump the mongo database
      ****************/
     send_webhook_message(&client, "Dumping the mongo database.").await;
+    let dump_config = "/root/.rust_backup_mongodump.yaml";
+    let _ = std::fs::remove_file(dump_config);
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut config = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dump_config)
+            .expect("failed to create mongodump config");
+        writeln!(config, "uri: \"{mongodb_uri}\"").expect("failed to write mongodump config");
+    }
     let output = Command::new("/usr/bin/mongodump")
-        .arg(format!("--uri={mongodb_uri}"))
+        .arg(format!("--config={dump_config}"))
         .arg(format!("-d={database_name}"))
         .arg("-o=/home/backup/")
         .arg("--gzip")
         .arg("--numParallelCollections=10")
         .output()
         .expect("failed to execute process");
+    let _ = std::fs::remove_file(dump_config);
 
     let dump_cmd = command_success(
         &output,
@@ -128,18 +142,20 @@ async fn main() {
      * delete the old file from the storage box
      ****************/
     let output = Command::new("sh")
+        .env("SSHPASS", &ssh_password)
         .arg("-c")
         .arg(format!(
-            "sshpass -p '{ssh_password}' ssh '-p23' {ssh_origin} 'ls ./{destination_dir}'",
+            "sshpass -e ssh '-p23' {ssh_origin} 'ls ./{destination_dir}'",
         ))
         .output()
         .expect("failed to execute process");
 
     // create a dir in the storage box
     Command::new("sh")
+        .env("SSHPASS", &ssh_password)
         .arg("-c")
         .arg(format!(
-            "sshpass -p '{ssh_password}' ssh '-p23' {ssh_origin} 'mkdir ./{destination_dir}{filename}'"
+            "sshpass -e ssh '-p23' {ssh_origin} 'mkdir ./{destination_dir}{filename}'"
         ))
         .output()
         .expect("failed to execute process");
@@ -172,9 +188,10 @@ async fn main() {
             .await;
 
             let output = Command::new("sh")
+                .env("SSHPASS", &ssh_password)
                 .arg("-c")
                 .arg(format!(
-                    "sshpass -p '{ssh_password}' ssh -p 23 {ssh_origin} 'rm -rf ./{destination_dir}{old_file}'"
+                    "sshpass -e ssh -p 23 {ssh_origin} 'rm -rf ./{destination_dir}{old_file}'"
                 ))
                 .output()
                 .expect("failed to execute process");
@@ -256,9 +273,10 @@ async fn main() {
      ****************/
     send_webhook_message(&client, "Copying the zip file to the storage box.").await;
     let output = Command::new("sh")
+        .env("SSHPASS", &ssh_password)
         .arg("-c")
         .arg(format!(
-            "sshpass -p '{ssh_password}' rsync -e 'ssh -p23' --recursive /home/backup/zips/{filename}/* {ssh_origin}:{destination_dir}{filename}"
+            "sshpass -e rsync -e 'ssh -p23' --recursive /home/backup/zips/{filename}/* {ssh_origin}:{destination_dir}{filename}"
         ))
         .output()
         .expect("failed to execute process");
