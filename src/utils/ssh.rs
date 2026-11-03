@@ -1,67 +1,92 @@
-use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 pub struct SshConnection {
+    origin: String,
     control_path: PathBuf,
+    known_hosts: PathBuf,
 }
 
 impl SshConnection {
-    pub fn new(ssh_origin: &str) -> Self {
-        let control_dir = PathBuf::from("/tmp/ssh-control");
-        fs::create_dir_all(&control_dir).ok();
-        let control_path = control_dir.join(format!("backup-{}", ssh_origin.replace('@', "-")));
-
-        Self { control_path }
+    pub fn new(origin: &str, state_dir: &std::path::Path, known_hosts: PathBuf) -> Self {
+        Self {
+            origin: origin.to_string(),
+            control_path: state_dir.join("ssh.sock"),
+            known_hosts,
+        }
     }
 
-    pub fn establish(&self, ssh_origin: &str, password: &str) -> bool {
-        // Use environment variable to avoid shell escaping issues
-        let status = Command::new("sshpass")
+    fn common_opts(&self) -> Vec<String> {
+        vec![
+            "-p".into(),
+            "23".into(),
+            "-o".into(),
+            format!("ControlPath={}", self.control_path.display()),
+            "-o".into(),
+            "StrictHostKeyChecking=accept-new".into(),
+            "-o".into(),
+            format!("UserKnownHostsFile={}", self.known_hosts.display()),
+            "-o".into(),
+            "BatchMode=no".into(),
+        ]
+    }
+
+    /// Opens the shared control connection. The password reaches sshpass through SSHPASS only.
+    pub fn establish(&self, password: &str) -> Result<(), String> {
+        let out = Command::new("sshpass")
             .env("SSHPASS", password)
+            .arg("-e")
+            .arg("ssh")
+            .args(self.common_opts())
             .args([
-                "-e", // read password from SSHPASS env var
-                "ssh",
-                "-p",
-                "23",
                 "-M",
                 "-N",
                 "-f",
                 "-o",
-                &format!("ControlPath={}", self.control_path.display()),
+                "ControlPersist=20m",
                 "-o",
-                "ControlPersist=10m",
-                "-o",
-                "StrictHostKeyChecking=no", // for automated use
-                "-o",
-                "UserKnownHostsFile=/dev/null", // for automated use
-                ssh_origin,
+                "ServerAliveInterval=30",
             ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        // Give it a moment to establish
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        status
+            .arg(&self.origin)
+            .output()
+            .map_err(|e| format!("failed to start sshpass: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).to_string())
+        }
     }
 
-    pub fn get_control_path(&self) -> String {
-        self.control_path.to_string_lossy().to_string()
+    /// Runs one command on the Storage Box over the control connection.
+    pub fn run(&self, remote_cmd: &str) -> Output {
+        Command::new("ssh")
+            .args(self.common_opts())
+            .arg(&self.origin)
+            .arg(remote_cmd)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run ssh: {e}"))
+    }
+
+    /// `-e` value for rsync so uploads reuse the control connection.
+    pub fn rsync_shell(&self) -> String {
+        format!(
+            "ssh -p 23 -T -o Compression=no -o ControlPath={} -o UserKnownHostsFile={}",
+            self.control_path.display(),
+            self.known_hosts.display()
+        )
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
     }
 }
 
 impl Drop for SshConnection {
     fn drop(&mut self) {
-        // Clean up the control socket
-        Command::new("ssh")
-            .args([
-                "-O",
-                "exit",
-                "-o",
-                &format!("ControlPath={}", self.control_path.display()),
-            ])
-            .output()
-            .ok();
+        let _ = Command::new("ssh")
+            .args(["-O", "exit", "-o"])
+            .arg(format!("ControlPath={}", self.control_path.display()))
+            .arg(&self.origin)
+            .output();
     }
 }

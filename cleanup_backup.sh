@@ -1,26 +1,22 @@
 #!/bin/bash
+# Stops a stuck rust_backup run and its own mongodump, then clears the lock.
+set -u
+STATE_DIR="${STATE_DIR:-/run/rust_backup}"
+LOCK="$STATE_DIR/lock"
 
-echo "Cleaning up backup processes..."
-
-# Kill rust_backup processes
-pkill -f rust_backup
-
-# Kill mongodump processes  
-pkill -f mongodump
-
-# Read mongodump PID from file and kill it specifically
-if [ -f "/tmp/rust_backup_mongodump.pid" ]; then
-    MONGODUMP_PID=$(cat /tmp/rust_backup_mongodump.pid)
-    echo "Killing mongodump PID: $MONGODUMP_PID"
-    kill -KILL -$MONGODUMP_PID 2>/dev/null || true
-    kill -9 $MONGODUMP_PID 2>/dev/null || true
+if [ -f "$LOCK" ]; then
+    PID=$(cat "$LOCK")
+    if grep -qa rust_backup "/proc/$PID/cmdline" 2>/dev/null; then
+        echo "Stopping rust_backup (PID $PID)"
+        kill -TERM "$PID"
+        sleep 5
+    fi
 fi
 
-# Remove lock files
-rm -f /tmp/rust_backup_pid.lock
-rm -f /tmp/rust_backup_mongodump.pid
+for PGID in $(pgrep -f "mongodump --config=$STATE_DIR/mongodump.yaml" | xargs -r -n1 ps -o pgid= -p | sort -u); do
+    echo "Stopping backup mongodump (process group $PGID)"
+    kill -TERM -- "-$PGID" 2>/dev/null || true
+done
 
-# Force kill any remaining mongodump processes
-pkill -9 -f mongodump
-
-echo "Cleanup complete!"
+rm -f "$LOCK" "$STATE_DIR/mongodump.yaml"
+echo "Cleanup complete."
