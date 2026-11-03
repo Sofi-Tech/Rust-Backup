@@ -91,7 +91,7 @@ impl Config {
             ssh_password: required("SSH_PASSWORD"),
             known_hosts: PathBuf::from(optional(
                 "SSH_KNOWN_HOSTS",
-                &state_dir.join("known_hosts").to_string_lossy(),
+                "/var/lib/rust_backup/known_hosts",
             )),
             webhook_url: env::var("BACKUP_WEBHOOK_URL")
                 .ok()
@@ -222,9 +222,12 @@ async fn main() {
     let client = webhook.as_ref();
     let instant = Instant::now();
 
-    if let Err(e) = prepare_state_dir(&cfg.state_dir) {
-        eprintln!("cannot prepare {}: {e}", cfg.state_dir.display());
-        std::process::exit(1);
+    let known_hosts_dir = cfg.known_hosts.parent().unwrap_or(Path::new("/"));
+    for dir in [cfg.state_dir.as_path(), known_hosts_dir] {
+        if let Err(e) = prepare_state_dir(dir) {
+            eprintln!("cannot prepare {}: {e}", dir.display());
+            std::process::exit(1);
+        }
     }
     let lock = cfg.state_dir.join("lock");
     if !acquire_lock(&lock) {
