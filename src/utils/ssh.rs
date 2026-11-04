@@ -26,8 +26,6 @@ impl SshConnection {
             "StrictHostKeyChecking=accept-new".into(),
             "-o".into(),
             format!("UserKnownHostsFile={}", self.known_hosts.display()),
-            "-o".into(),
-            "BatchMode=no".into(),
         ]
     }
 
@@ -39,6 +37,8 @@ impl SshConnection {
             .arg("ssh")
             .args(self.common_opts())
             .args([
+                "-o",
+                "BatchMode=no",
                 "-M",
                 "-N",
                 "-f",
@@ -57,10 +57,26 @@ impl SshConnection {
         }
     }
 
+    /// Reopens the control connection if ControlPersist expired, e.g. during a long dump.
+    pub fn ensure(&self, password: &str) -> Result<(), String> {
+        let alive = Command::new("ssh")
+            .args(self.common_opts())
+            .args(["-O", "check"])
+            .arg(&self.origin)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if alive {
+            Ok(())
+        } else {
+            self.establish(password)
+        }
+    }
+
     /// Runs one command on the Storage Box over the control connection.
     pub fn run(&self, remote_cmd: &str) -> Output {
         Command::new("ssh")
             .args(self.common_opts())
+            .args(["-o", "BatchMode=yes"])
             .arg(&self.origin)
             .arg(remote_cmd)
             .output()
@@ -70,7 +86,7 @@ impl SshConnection {
     /// `-e` value for rsync so uploads reuse the control connection.
     pub fn rsync_shell(&self) -> String {
         format!(
-            "ssh -p 23 -T -o Compression=no -o ControlPath={} -o UserKnownHostsFile={}",
+            "ssh -p 23 -T -o Compression=no -o BatchMode=yes -o ControlPath={} -o UserKnownHostsFile={}",
             self.control_path.display(),
             self.known_hosts.display()
         )

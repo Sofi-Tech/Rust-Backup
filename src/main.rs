@@ -372,6 +372,18 @@ async fn main() {
     )
     .await;
 
+    if let Err(e) = ssh.ensure(&cfg.ssh_password) {
+        fail(
+            client,
+            &format!(
+                "Storage Box reconnect failed: {}",
+                truncate_for_webhook(&e, 1500)
+            ),
+            1,
+        )
+        .await;
+    }
+
     let remote_tmp = format!("{}/{name}.tmp", cfg.remote_root);
     let remote_final = format!("{}/{name}", cfg.remote_root);
     let remote_manifest = match write_sha256_manifest(&local_dir, &remote_tmp) {
