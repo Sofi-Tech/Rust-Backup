@@ -18,5 +18,8 @@ for PGID in $(pgrep -f "mongodump --config=$STATE_DIR/mongodump.yaml" | xargs -r
     kill -TERM -- "-$PGID" 2>/dev/null || true
 done
 
-rm -f "$LOCK" "$STATE_DIR/mongodump.yaml"
+if [ -S "$STATE_DIR/ssh.sock" ] && [ -n "${SSH_ORIGIN:-}" ]; then
+    ssh -O exit -o "ControlPath=$STATE_DIR/ssh.sock" "$SSH_ORIGIN" 2>/dev/null || true
+fi
+rm -f "$LOCK" "$STATE_DIR/mongodump.yaml" "$STATE_DIR/ssh.sock" "$STATE_DIR/ssh.stderr"
 echo "Cleanup complete."

@@ -105,10 +105,27 @@ impl Config {
 struct Cleanup {
     lock: PathBuf,
     dump_config: PathBuf,
+    ssh_origin: String,
+    ssh_control_path: PathBuf,
+    ssh_stderr: PathBuf,
+    ssh_master_pid: AtomicI32,
     mongodump_pgid: AtomicI32,
 }
 
 static CLEANUP: OnceLock<Cleanup> = OnceLock::new();
+
+fn process_matches(pid: u32, needle: &str) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|cmd| String::from_utf8_lossy(&cmd).contains(needle))
+        .unwrap_or(false)
+}
+
+fn sync_ssh_pid(ssh: &SshConnection) {
+    if let Some(c) = CLEANUP.get() {
+        c.ssh_master_pid
+            .store(ssh.master_pid().unwrap_or(0) as i32, Ordering::SeqCst);
+    }
+}
 
 fn cleanup() {
     let Some(c) = CLEANUP.get() else { return };
@@ -118,6 +135,21 @@ fn cleanup() {
             .args(["-TERM", "--", &format!("-{pgid}")])
             .output();
     }
+    if c.ssh_control_path.exists() {
+        let _ = Command::new("ssh")
+            .args(["-O", "exit", "-o"])
+            .arg(format!("ControlPath={}", c.ssh_control_path.display()))
+            .arg(&c.ssh_origin)
+            .output();
+    }
+    let ssh_pid = c.ssh_master_pid.swap(0, Ordering::SeqCst);
+    if ssh_pid > 0 && process_matches(ssh_pid as u32, "sshpass") {
+        let _ = Command::new("kill")
+            .args(["-TERM", &ssh_pid.to_string()])
+            .output();
+    }
+    let _ = fs::remove_file(&c.ssh_control_path);
+    let _ = fs::remove_file(&c.ssh_stderr);
     let _ = fs::remove_file(&c.dump_config);
     let _ = fs::remove_file(&c.lock);
 }
@@ -138,9 +170,7 @@ fn prepare_state_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn process_alive(pid: u32) -> bool {
-    fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|cmd| String::from_utf8_lossy(&cmd).contains("rust_backup"))
-        .unwrap_or(false)
+    process_matches(pid, "rust_backup")
 }
 
 /// Returns false when another live backup already holds the lock.
@@ -234,9 +264,14 @@ async fn main() {
         eprintln!("Another backup is already running. Exiting.");
         return;
     }
+    let mut ssh = SshConnection::new(&cfg.ssh_origin, &cfg.state_dir, cfg.known_hosts.clone());
     let _ = CLEANUP.set(Cleanup {
         lock,
         dump_config: cfg.state_dir.join("mongodump.yaml"),
+        ssh_origin: ssh.origin().to_string(),
+        ssh_control_path: ssh.control_path().to_path_buf(),
+        ssh_stderr: ssh.stderr_path().to_path_buf(),
+        ssh_master_pid: AtomicI32::new(0),
         mongodump_pgid: AtomicI32::new(0),
     });
 
@@ -263,7 +298,6 @@ async fn main() {
     let label = format!("`{}` backup", cfg.db_name);
     send_webhook_message(client, &format!("{label} started.")).await;
 
-    let ssh = SshConnection::new(&cfg.ssh_origin, &cfg.state_dir, cfg.known_hosts.clone());
     if let Err(e) = ssh.establish(&cfg.ssh_password) {
         fail(
             client,
@@ -275,6 +309,7 @@ async fn main() {
         )
         .await;
     }
+    sync_ssh_pid(&ssh);
 
     let dump_root = cfg.base_dir.join("dump");
     let zips = cfg.base_dir.join("zips");
@@ -372,6 +407,16 @@ async fn main() {
     )
     .await;
 
+    let remote_tmp = format!("{}/{name}.tmp", cfg.remote_root);
+    let remote_final = format!("{}/{name}", cfg.remote_root);
+    let remote_manifest = match write_sha256_manifest(&local_dir, &remote_tmp) {
+        Ok(m) => m,
+        Err(e) => fail(client, &format!("Error writing SHA-256 manifest: {e}"), 4).await,
+    };
+    if let Err(e) = fs::write(local_dir.join("sha256sums.remote.txt"), remote_manifest) {
+        fail(client, &format!("Error writing remote manifest: {e}"), 4).await;
+    }
+
     if let Err(e) = ssh.ensure(&cfg.ssh_password) {
         fail(
             client,
@@ -383,16 +428,7 @@ async fn main() {
         )
         .await;
     }
-
-    let remote_tmp = format!("{}/{name}.tmp", cfg.remote_root);
-    let remote_final = format!("{}/{name}", cfg.remote_root);
-    let remote_manifest = match write_sha256_manifest(&local_dir, &remote_tmp) {
-        Ok(m) => m,
-        Err(e) => fail(client, &format!("Error writing SHA-256 manifest: {e}"), 4).await,
-    };
-    if let Err(e) = fs::write(local_dir.join("sha256sums.remote.txt"), remote_manifest) {
-        fail(client, &format!("Error writing remote manifest: {e}"), 4).await;
-    }
+    sync_ssh_pid(&ssh);
 
     remote(
         client,
@@ -435,6 +471,19 @@ async fn main() {
         }
         Err(e) => fail(client, &format!("Cannot start rsync: {e}"), 5).await,
     }
+
+    if let Err(e) = ssh.ensure(&cfg.ssh_password) {
+        fail(
+            client,
+            &format!(
+                "Storage Box reconnect failed after upload: {}",
+                truncate_for_webhook(&e, 1500)
+            ),
+            1,
+        )
+        .await;
+    }
+    sync_ssh_pid(&ssh);
 
     remote(
         client,
@@ -508,5 +557,7 @@ async fn main() {
         ),
     )
     .await;
+    ssh.close();
+    sync_ssh_pid(&ssh);
     cleanup();
 }
